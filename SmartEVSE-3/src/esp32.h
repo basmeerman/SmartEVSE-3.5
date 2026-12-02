@@ -257,5 +257,15 @@ MicroOcpp::TxNotification ocppGetTxNotification();
 
 bool ocppLockingTxDefined();
 
+// BootNotification charge point identity (vendor, model, serial, firmware).
+// Each field follows a built-in default until the owner saves a different
+// value in the web UI. Rules live in ocpp_logic.c (ocpp_resolve_boot_field).
+#include "ocpp_logic.h"
+const char *ocppBootDefault(ocpp_boot_field_t field);   // built-in default
+const char *ocppBootDisplay(ocpp_boot_field_t field);   // value shown in the web UI
+const char *ocppBootReport(ocpp_boot_field_t field);    // value sent, NULL = omitted
+bool ocppBootIsOverridden(ocpp_boot_field_t field);
+void ocppBootStore(ocpp_boot_field_t field, const char *value);  // value must be validated
+
 
 #endif

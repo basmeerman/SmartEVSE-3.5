@@ -378,14 +378,27 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
             doc["ocpp"]["auto_auth_idtag"] = freevendIdTag ? freevendIdTag->getString() : "";
         }
         {
-            // Meter identity reported in BootNotification. Always readable, so
-            // the operator can check what was sent without an OCPP connection.
-            extern uint8_t OcppMeterManual;
-            extern char OcppMeterType[];
-            extern char OcppMeterSerial[];
-            doc["ocpp"]["meter_manual"] = OcppMeterManual ? 1 : 0;
-            doc["ocpp"]["meter_type"] = OcppMeterType;
-            doc["ocpp"]["meter_serial"] = OcppMeterSerial;
+            // BootNotification identity (charge point + meter). Always readable,
+            // so the operator can check what is sent without an OCPP connection.
+            // Per field: the value the web UI should show (override,
+            // or the default the field is following) plus the defaults, so the
+            // UI can offer "restore defaults". Pointers, not copies: all of these
+            // are globals or literals that outlive serialisation.
+            static const struct { ocpp_boot_field_t field; const char *key; const char *def_key; } bootFields[] = {
+                { OCPP_BOOT_CP_VENDOR,  "cp_vendor",  "cp_vendor_default"  },
+                { OCPP_BOOT_CP_MODEL,   "cp_model",   "cp_model_default"   },
+                { OCPP_BOOT_CP_SERIAL,  "cp_serial",  "cp_serial_default"  },
+                { OCPP_BOOT_FW_VERSION, "fw_version", "fw_version_default" },
+                { OCPP_BOOT_METER_TYPE,   "meter_type",   "meter_type_default"   },
+                { OCPP_BOOT_METER_SERIAL, "meter_serial", "meter_serial_default" },
+            };
+            for (const auto &bf : bootFields) {
+                doc["ocpp"][bf.key] = ocppBootDisplay(bf.field);
+                doc["ocpp"][bf.def_key] = ocppBootDefault(bf.field);
+            }
+            // Deprecated, read-only: 1 when either meter field is overridden.
+            doc["ocpp"]["meter_manual"] = (ocppBootIsOverridden(OCPP_BOOT_METER_TYPE)
+                                        || ocppBootIsOverridden(OCPP_BOOT_METER_SERIAL)) ? 1 : 0;
         }
 
         if (OcppWsClient && OcppWsClient->isConnected()) {
@@ -500,7 +513,9 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
 #endif
             return false;                                                       // handled in network.cpp
         }
-        DynamicJsonDocument doc(512); // https://arduinojson.org/v6/assistant/
+        // 768: an OCPP save echoes up to ~14 fields, incl. the 4 charge point
+        // identity fields and copied error strings (https://arduinojson.org/v6/assistant/)
+        DynamicJsonDocument doc(768);
 
         if(request->hasParam("backlight")) {
             int backlight = request->getParam("backlight")->value().toInt();
@@ -865,38 +880,43 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
                     }
                 }
 
-                if(request->hasParam("ocpp_meter_manual")) {
-                    extern uint8_t OcppMeterManual;
-                    OcppMeterManual = request->getParam("ocpp_meter_manual")->value().toInt() ? 1 : 0;
-                    doc["ocpp_meter_manual"] = OcppMeterManual;
-                }
-
-                if(request->hasParam("ocpp_meter_type")) {
-                    extern char OcppMeterType[];
-                    const String value = request->getParam("ocpp_meter_type")->value();
-                    ocpp_validate_result_t vr = ocpp_validate_meter_field(value.c_str());
-                    if (vr == OCPP_VALIDATE_TOO_LONG) {
-                        doc["ocpp_meter_type"] = "Meter type exceeds 25 characters";
-                    } else if (vr != OCPP_VALIDATE_OK) {
-                        doc["ocpp_meter_type"] = "Invalid meter type";
-                    } else {
-                        snprintf(OcppMeterType, OCPP_METER_FIELD_MAX + 1, "%s", value.c_str());
-                        doc["ocpp_meter_type"] = OcppMeterType;
+                {
+                    // BootNotification charge point identity. Submitting the
+                    // default unchanged keeps the field following its default.
+                    static const struct { ocpp_boot_field_t field; const char *param; const char *label; } bootParams[] = {
+                        { OCPP_BOOT_CP_VENDOR,  "ocpp_cp_vendor",  "Vendor"           },
+                        { OCPP_BOOT_CP_MODEL,   "ocpp_cp_model",   "Model"            },
+                        { OCPP_BOOT_CP_SERIAL,  "ocpp_cp_serial",  "Serial number"    },
+                        { OCPP_BOOT_FW_VERSION, "ocpp_fw_version", "Firmware version" },
+                        { OCPP_BOOT_METER_TYPE,   "ocpp_meter_type",   "Meter type"   },
+                        { OCPP_BOOT_METER_SERIAL, "ocpp_meter_serial", "Meter serial" },
+                    };
+                    for (const auto &bp : bootParams) {
+                        if (!request->hasParam(bp.param)) continue;
+                        const String value = request->getParam(bp.param)->value();
+                        ocpp_validate_result_t vr = ocpp_validate_boot_field(bp.field, value.c_str());
+                        if (vr == OCPP_VALIDATE_OK) {
+                            ocppBootStore(bp.field, value.c_str());
+                            doc[bp.param] = ocppBootDisplay(bp.field);
+                        } else {
+                            char msg[64];
+                            snprintf(msg, sizeof(msg), "%s %s", bp.label,
+                                     vr == OCPP_VALIDATE_EMPTY ? "is required"
+                                   : vr == OCPP_VALIDATE_TOO_LONG ? "is too long"
+                                   : "contains invalid characters");
+                            doc[bp.param] = msg;     // copied by ArduinoJson
+                        }
                     }
                 }
 
-                if(request->hasParam("ocpp_meter_serial")) {
-                    extern char OcppMeterSerial[];
-                    const String value = request->getParam("ocpp_meter_serial")->value();
-                    ocpp_validate_result_t vr = ocpp_validate_meter_field(value.c_str());
-                    if (vr == OCPP_VALIDATE_TOO_LONG) {
-                        doc["ocpp_meter_serial"] = "Meter serial exceeds 25 characters";
-                    } else if (vr != OCPP_VALIDATE_OK) {
-                        doc["ocpp_meter_serial"] = "Invalid meter serial";
-                    } else {
-                        snprintf(OcppMeterSerial, OCPP_METER_FIELD_MAX + 1, "%s", value.c_str());
-                        doc["ocpp_meter_serial"] = OcppMeterSerial;
-                    }
+                // Deprecated: the old meter-identity "Manual" switch. Kept so a
+                // stale web UI or REST client still works: 0 meant "report the
+                // built-in meter name and no serial", i.e. follow both defaults.
+                if(request->hasParam("ocpp_meter_manual")
+                   && request->getParam("ocpp_meter_manual")->value().toInt() == 0) {
+                    ocppBootStore(OCPP_BOOT_METER_TYPE, ocppBootDefault(OCPP_BOOT_METER_TYPE));
+                    ocppBootStore(OCPP_BOOT_METER_SERIAL, ocppBootDefault(OCPP_BOOT_METER_SERIAL));
+                    doc["ocpp_meter_manual"] = 0;
                 }
 
                 // Apply changes in OcppWsClient

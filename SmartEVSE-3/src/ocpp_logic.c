@@ -300,35 +300,6 @@ ocpp_validate_result_t ocpp_validate_auth_key(const char *auth_key) {
     return OCPP_VALIDATE_OK;
 }
 
-/* ---- BootNotification meter identity ---- */
-
-ocpp_validate_result_t ocpp_validate_meter_field(const char *value) {
-    size_t len;
-    size_t i;
-
-    if (!value || value[0] == '\0') {
-        /* Empty means "not set": the resolver falls back or omits the field. */
-        return OCPP_VALIDATE_OK;
-    }
-
-    len = strlen(value);
-    if (len > OCPP_METER_FIELD_MAX) {
-        return OCPP_VALIDATE_TOO_LONG;
-    }
-
-    /* CiString: printable ASCII only. A stray control character would either be
-     * escaped into the BootNotification JSON or rejected by the CSMS, and
-     * neither is a useful failure during onboarding. */
-    for (i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)value[i];
-        if (c < 0x20 || c > 0x7E) {
-            return OCPP_VALIDATE_BAD_CHARS;
-        }
-    }
-
-    return OCPP_VALIDATE_OK;
-}
-
 /* True when a string carries something other than spaces. A field holding only
  * whitespace is a typo, not a declaration. */
 static bool ocpp_has_content(const char *s) {
@@ -344,29 +315,93 @@ static bool ocpp_has_content(const char *s) {
     return false;
 }
 
-void ocpp_resolve_meter_identity(bool        manual,
-                                 const char *type_override,
-                                 const char *serial_override,
-                                 const char *default_name,
-                                 const char **out_type,
-                                 const char **out_serial) {
-    if (out_type) {
-        if (manual && ocpp_has_content(type_override)) {
-            *out_type = type_override;
-        } else {
-            *out_type = default_name;          /* may itself be NULL: caller omits */
+/* ---- BootNotification charge point identity ---- */
+
+size_t ocpp_boot_field_max_len(ocpp_boot_field_t field) {
+    switch (field) {
+        case OCPP_BOOT_CP_VENDOR:  return OCPP_CP_VENDOR_MAX;
+        case OCPP_BOOT_CP_MODEL:   return OCPP_CP_MODEL_MAX;
+        case OCPP_BOOT_CP_SERIAL:  return OCPP_CP_SERIAL_MAX;
+        case OCPP_BOOT_FW_VERSION: return OCPP_FW_VERSION_MAX;
+        case OCPP_BOOT_METER_TYPE:
+        case OCPP_BOOT_METER_SERIAL: return OCPP_METER_FIELD_MAX;
+        default:                   return 0;
+    }
+}
+
+/* chargePointVendor and chargePointModel are mandatory in OCPP 1.6. */
+static bool ocpp_boot_field_required(ocpp_boot_field_t field) {
+    return field == OCPP_BOOT_CP_VENDOR || field == OCPP_BOOT_CP_MODEL;
+}
+
+ocpp_validate_result_t ocpp_validate_boot_field(ocpp_boot_field_t field, const char *value) {
+    size_t max = ocpp_boot_field_max_len(field);
+    size_t len;
+    size_t i;
+
+    if (max == 0) {
+        return OCPP_VALIDATE_BAD_CHARS;     /* unknown field: never accept */
+    }
+
+    if (!ocpp_has_content(value)) {
+        return ocpp_boot_field_required(field) ? OCPP_VALIDATE_EMPTY : OCPP_VALIDATE_OK;
+    }
+
+    len = strlen(value);
+    if (len > max) {
+        return OCPP_VALIDATE_TOO_LONG;
+    }
+
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)value[i];
+        if (c < 0x20 || c > 0x7E) {
+            return OCPP_VALIDATE_BAD_CHARS;
         }
     }
 
-    if (out_serial) {
-        /* Only ever reported when the operator entered one. There is no serial
-         * to fall back to — the firmware cannot read it from the meter. */
-        if (manual && ocpp_has_content(serial_override)) {
-            *out_serial = serial_override;
-        } else {
-            *out_serial = NULL;
+    return OCPP_VALIDATE_OK;
+}
+
+const char *ocpp_resolve_boot_field(ocpp_boot_field_t field,
+                                    bool              overridden,
+                                    const char       *override_value,
+                                    const char       *default_value) {
+    if (ocpp_boot_field_max_len(field) == 0) {
+        return NULL;
+    }
+
+    if (overridden) {
+        if (ocpp_has_content(override_value)) {
+            return override_value;
+        }
+        /* Cleared by the owner: omit optional fields. A required field can
+         * not be omitted, so a blank override falls through to the default. */
+        if (!ocpp_boot_field_required(field)) {
+            return NULL;
         }
     }
+
+    return ocpp_has_content(default_value) ? default_value : NULL;
+}
+
+bool ocpp_boot_field_is_override(const char *submitted, const char *default_value) {
+    if (!submitted)     submitted = "";
+    if (!default_value) default_value = "";
+    return strcmp(submitted, default_value) != 0;
+}
+
+uint8_t ocpp_migrate_meter_manual(bool manual, const char *meter_type, const char *meter_serial) {
+    uint8_t bits = 0;
+    if (!manual) {
+        return 0;
+    }
+    if (ocpp_has_content(meter_type)) {
+        bits |= (uint8_t)(1u << OCPP_BOOT_METER_TYPE);
+    }
+    if (ocpp_has_content(meter_serial)) {
+        bits |= (uint8_t)(1u << OCPP_BOOT_METER_SERIAL);
+    }
+    return bits;
 }
 
 /* ---- IEC 61851 → OCPP StatusNotification mapping ---- */

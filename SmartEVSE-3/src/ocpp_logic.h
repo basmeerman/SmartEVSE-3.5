@@ -133,51 +133,85 @@ ocpp_validate_result_t ocpp_validate_auth_key(const char *auth_key);
 /* ---- BootNotification meter identity ---- */
 
 /*
- * OCPP 1.6 caps meterType and meterSerialNumber at CiString25.
+ * OCPP 1.6 caps meterType and meterSerialNumber at CiString25. Both are part of
+ * the BootNotification identity below (OCPP_BOOT_METER_TYPE / _SERIAL).
  */
 #define OCPP_METER_FIELD_MAX 25
 
-/*
- * Validate a meterType / meterSerialNumber value entered by the operator.
- *
- * Empty is valid and means "not set" — the resolver below then falls back to
- * the built-in meter name, or omits the serial entirely.
- */
-ocpp_validate_result_t ocpp_validate_meter_field(const char *value);
+/* ---- BootNotification charge point identity ---- */
 
 /*
- * Decide what BootNotification should report for the connected EV meter.
+ * Owner-configurable BootNotification fields. Each follows a built-in default
+ * (vendor "Stegen Electronics", model "SmartEVSE", the controller serial, the
+ * running firmware version) until the owner saves a different value, so a
+ * backend's allow-list and firmware-matching rules can be exercised in testing.
  *
- * The firmware knows its meter only by the short display name in EMConfig[]
- * ("Eastron3P"), which is a UI label capped at 10 characters — not the
- * type-approved model designation an inboekdienstverlener needs to match
- * against a MID conformity declaration ("Eastron SDM72D-M-MID"), and the meter's
- * serial number is not readable over Modbus at all. Both therefore have to come
- * from the operator, who has the meter's type plate in front of them.
+ * Same rules for meterType (default: the EV meter's EMConfig name) and
+ * meterSerialNumber (no default: it cannot be read over Modbus).
  *
- *   manual          — operator enabled manual meter identity
- *   type_override   — operator-entered model designation, may be NULL or empty
- *   serial_override — operator-entered serial number, may be NULL or empty
- *   default_name    — EMConfig[].Desc for the configured EV meter
- *
- * On return:
- *   *out_type   — string to publish as meterType (never NULL; falls back to
- *                 default_name)
- *   *out_serial — string to publish as meterSerialNumber, or NULL to omit the
- *                 field. Publishing an empty or placeholder serial would be
- *                 worse than omitting it: it looks like an answer during a
- *                 fraud-prevention check that is meant to be document-backed.
- *
- * Note this is an operator declaration, not a device-verified fact. The charger
- * cannot read a MID certificate; it can only report what it was told, so that
- * the session data corroborates the paperwork submitted at onboarding.
+ * OCPP 1.6 limits: chargePointVendor / chargePointModel CiString20 (required),
+ * chargePointSerialNumber CiString25, firmwareVersion CiString50,
+ * meterType / meterSerialNumber CiString25 (optional).
  */
-void ocpp_resolve_meter_identity(bool        manual,
-                                 const char *type_override,
-                                 const char *serial_override,
-                                 const char *default_name,
-                                 const char **out_type,
-                                 const char **out_serial);
+typedef enum {
+    OCPP_BOOT_CP_VENDOR  = 0,
+    OCPP_BOOT_CP_MODEL   = 1,
+    OCPP_BOOT_CP_SERIAL  = 2,
+    OCPP_BOOT_FW_VERSION = 3,
+    OCPP_BOOT_METER_TYPE = 4,
+    OCPP_BOOT_METER_SERIAL = 5,
+    OCPP_BOOT_FIELD_COUNT                 /* must stay <= 8: override bits fit a uint8_t */
+} ocpp_boot_field_t;
+
+#define OCPP_CP_VENDOR_MAX   20
+#define OCPP_CP_MODEL_MAX    20
+#define OCPP_CP_SERIAL_MAX   25
+#define OCPP_FW_VERSION_MAX  50
+/* meterType / meterSerialNumber share OCPP_METER_FIELD_MAX (CiString25). */
+
+/* CiString limit of a field; 0 for an unknown field. */
+size_t ocpp_boot_field_max_len(ocpp_boot_field_t field);
+
+/*
+ * Validate an owner-submitted value. Required fields (vendor, model) reject an
+ * empty or whitespace-only value with OCPP_VALIDATE_EMPTY; optional fields
+ * accept empty, meaning "omit from the BootNotification". Also rejects values
+ * over the CiString limit and anything outside printable ASCII.
+ */
+ocpp_validate_result_t ocpp_validate_boot_field(ocpp_boot_field_t field, const char *value);
+
+/*
+ * Decide what to report for one field.
+ *
+ *   overridden     — owner stored an override for this field
+ *   override_value — the stored override, may be NULL or empty
+ *   default_value  — built-in default, may be NULL or empty
+ *
+ * Returns the string to publish, or NULL to omit the field (MicroOcpp's
+ * ChargerCredentials skips NULL members). Required fields never return an empty
+ * value: a blank override falls back to the default.
+ */
+const char *ocpp_resolve_boot_field(ocpp_boot_field_t field,
+                                    bool              overridden,
+                                    const char       *override_value,
+                                    const char       *default_value);
+
+/*
+ * True when a submitted value must be stored as an override, i.e. it differs
+ * from the default. Submitting the default unchanged — what the web UI does
+ * when the owner saves the OCPP section without touching the field — keeps the
+ * field following its default, so firmwareVersion tracks upgrades. NULL and ""
+ * compare equal.
+ */
+bool ocpp_boot_field_is_override(const char *submitted, const char *default_value);
+
+/*
+ * One-time migration of the old meter-identity "Manual" switch to override
+ * bits (bit n = ocpp_boot_field_t n). Preserves what the old firmware sent:
+ * with Manual on, a non-blank type or serial becomes an override; blank entries
+ * and everything saved with Manual off keep following the default.
+ */
+uint8_t ocpp_migrate_meter_manual(bool manual, const char *meter_type, const char *meter_serial);
 
 /* ---- IEC 61851 → OCPP StatusNotification mapping ---- */
 

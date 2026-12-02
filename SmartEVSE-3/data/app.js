@@ -734,17 +734,16 @@ function loadData() {
                     ? 'Auth key configured (enter new value to replace)'
                     : 'Only for SP2 connections';
 
-                /* Meter identity: same first-load-only rule as the fields above,
-                 * so the 5s poll cannot overwrite half-typed input. The manual
-                 * checkbox drives whether the two inputs are editable. */
-                var mtrTypeField = $id('ocpp_meter_type');
-                var mtrSerialField = $id('ocpp_meter_serial');
-                if (!mtrTypeField.value)   mtrTypeField.value   = data.ocpp.meter_type || '';
-                if (!mtrSerialField.value) mtrSerialField.value = data.ocpp.meter_serial || '';
-                if (!ocppMeterManualTouched) {
-                    $id('ocpp_meter_manual').checked = (data.ocpp.meter_manual == 1);
-                    applyOcppMeterManual();
-                }
+                /* Charge point identity: filled once per page load with the value
+                 * being reported (owner override, or the default it follows).
+                 * A once-flag rather than "field still empty", because clearing
+                 * an optional field is a meaningful edit the poll must not undo. */
+                ocppBootDefaults = {};
+                OCPP_BOOT_FIELDS.forEach(function(f) {
+                    ocppBootDefaults[f] = data.ocpp[f + '_default'] || '';
+                    if (!ocppBootLoaded) $id('ocpp_' + f).value = data.ocpp[f] || '';
+                });
+                ocppBootLoaded = true;
 
                 $id('ocpp_ws_status').textContent = data.ocpp.status;
             } else {
@@ -910,30 +909,39 @@ function toggleEnableOcppAutoAuth() {
  * it externally (same pattern as toggleMqttEdit). */
 function toggleOcppEdit() { /* kept for backward compat, no-op */ }
 
-/* Meter identity fields are only editable with the Manual checkbox ticked; with
- * it clear, BootNotification reports the built-in meter name and no serial.
- * `ocppMeterManualTouched` stops the background poll from resetting the
- * checkbox between a click and the save. */
-var ocppMeterManualTouched = false;
+/* BootNotification identity (charge point + meter). Element ids are 'ocpp_' + name and
+ * the /settings GET keys are the bare names. Saving a field unchanged keeps it
+ * following its built-in default (e.g. firmware version tracks upgrades). */
+var OCPP_BOOT_FIELDS = ['cp_vendor', 'cp_model', 'cp_serial', 'fw_version', 'meter_type', 'meter_serial'];
+var OCPP_BOOT_REQUIRED = { cp_vendor: 'Vendor', cp_model: 'Model' };
+var ocppBootLoaded = false;
+var ocppBootDefaults = {};
 
-function applyOcppMeterManual() {
-    var on = $id('ocpp_meter_manual').checked;
-    $id('ocpp_meter_type').disabled = !on;
-    $id('ocpp_meter_serial').disabled = !on;
-}
-
-function toggleOcppMeterManual() {
-    ocppMeterManualTouched = true;
-    applyOcppMeterManual();
+function restoreOcppBootDefaults() {
+    OCPP_BOOT_FIELDS.forEach(function(f) {
+        $id('ocpp_' + f).value = ocppBootDefaults[f] || '';
+    });
 }
 
 function configureOcpp() {
+    var msg = $id('ocpp_save_msg');
+    msg.textContent = '';
+    for (var f in OCPP_BOOT_REQUIRED) {
+        if (!$id('ocpp_' + f).value.trim()) {
+            msg.style.color = 'var(--red)';
+            msg.textContent = OCPP_BOOT_REQUIRED[f] + ' is required';
+            return;
+        }
+    }
     var params = {
         ocpp_update:          1,
         ocpp_backend_url:     $id('ocpp_backend_url').value,
         ocpp_cb_id:           $id('ocpp_cb_id').value,
         ocpp_auto_auth_idtag: $id('ocpp_auto_auth_idtag').value,
-        ocpp_meter_manual:    $id('ocpp_meter_manual').checked ? 1 : 0,
+        ocpp_cp_vendor:       $id('ocpp_cp_vendor').value,
+        ocpp_cp_model:        $id('ocpp_cp_model').value,
+        ocpp_cp_serial:       $id('ocpp_cp_serial').value,
+        ocpp_fw_version:      $id('ocpp_fw_version').value,
         ocpp_meter_type:      $id('ocpp_meter_type').value,
         ocpp_meter_serial:    $id('ocpp_meter_serial').value
     };
@@ -948,7 +956,23 @@ function configureOcpp() {
     var query = Object.keys(params)
         .map(function(k) { return k + "=" + encodeURIComponent(params[k]); })
         .join("&");
-    fetch("/settings?" + query, { method: 'POST' , body: '' });
+    /* The reply echoes each identity field: the stored value on success, an
+     * error message when the firmware rejected it. Show the rejections. */
+    fetch("/settings?" + query, { method: 'POST' , body: '' })
+        .then(function(r) { return r.json(); })
+        .then(function(res) {
+            var errs = OCPP_BOOT_FIELDS.filter(function(f) {
+                var k = 'ocpp_' + f;
+                return typeof res[k] === 'string' && res[k] !== params[k];
+            }).map(function(f) { return res['ocpp_' + f]; });
+            msg.textContent = errs.length ? errs.join('; ')
+                : 'Saved. Reconnect OCPP or reboot to resend BootNotification.';
+            msg.style.color = errs.length ? 'var(--red)' : 'var(--accent)';
+        })
+        .catch(function() {
+            msg.style.color = 'var(--red)';
+            msg.textContent = 'Save failed';
+        });
 }
 
 /* ========== Actions ========== */
@@ -1537,9 +1561,12 @@ fetch('/diag/status').then(function(r) { return r.json(); }).then(function(d) {
         '#ocpp_auth_key':          'SP2 Basic-Auth password. Leave empty to keep existing.',
         '#ocpp_auto_auth':         'Auto-authorize every plug-in without RFID (FreeVend mode)',
         '#ocpp_auto_auth_idtag':   'Default idTag sent for auto-authorized sessions',
-        '#ocpp_meter_manual':      'Report the meter model and serial entered below instead of the built-in meter name',
-        '#ocpp_meter_type':        'Meter model designation as printed on the type plate, matching its MID conformity declaration (max 25 chars)',
-        '#ocpp_meter_serial':      'Meter serial number, ties session data to one certified instrument (max 25 chars)',
+        '#ocpp_cp_vendor':         'chargePointVendor sent in BootNotification (required, max 20 chars)',
+        '#ocpp_cp_model':          'chargePointModel sent in BootNotification (required, max 20 chars)',
+        '#ocpp_cp_serial':         'chargePointSerialNumber (max 25 chars). Empty = not sent',
+        '#ocpp_fw_version':        'firmwareVersion (max 50 chars). Unchanged = follows the running firmware; empty = not sent',
+        '#ocpp_meter_type':        'meterType (max 25 chars). Unchanged = follows the EV meter setting; empty = not sent',
+        '#ocpp_meter_serial':      'meterSerialNumber from the meter type plate (max 25 chars). Empty = not sent',
         /* Diagnostics */
         '#diag_profile': 'Capture profile: general, solar, loadbal, modbus, or fast'
     };
