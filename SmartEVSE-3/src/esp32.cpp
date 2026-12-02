@@ -134,10 +134,21 @@ uint16_t LCDPin = 0;                                                        // P
 // matches against a MID conformity declaration, and the serial number is not
 // readable over Modbus at all. Both are therefore operator declarations, used
 // to corroborate the documents submitted at onboarding — the charger cannot
-// verify certification itself. Resolution rules: ocpp_resolve_meter_identity().
-uint8_t OcppMeterManual = 0;                                                // 0 = report the built-in meter name
+// verify certification itself. Overridden like the charge point identity below
+// (bits OCPP_BOOT_METER_TYPE / OCPP_BOOT_METER_SERIAL of OcppBootOverride).
 char OcppMeterType[OCPP_METER_FIELD_MAX + 1] = "";                          // e.g. "Eastron SDM72D-M-MID"
 char OcppMeterSerial[OCPP_METER_FIELD_MAX + 1] = "";                        // serial from the meter's type plate
+
+// OCPP BootNotification charge point identity — owner overrides for testing a
+// backend's allow-list / firmware-matching rules. A field without its bit in
+// OcppBootOverride follows the built-in default (ocppBootDefault()); with the
+// bit set, the stored string is reported, and an empty optional field is
+// omitted. Resolution rules: ocpp_resolve_boot_field().
+uint8_t OcppBootOverride = 0;                                               // bit n = ocpp_boot_field_t n overridden
+char OcppCpVendor[OCPP_CP_VENDOR_MAX + 1] = "";
+char OcppCpModel[OCPP_CP_MODEL_MAX + 1] = "";
+char OcppCpSerial[OCPP_CP_SERIAL_MAX + 1] = "";
+char OcppFwVersion[OCPP_FW_VERSION_MAX + 1] = "";
 uint8_t PIN_SW_IN, PIN_ACTA, PIN_ACTB, PIN_RCM_FAULT, PIN_RS485_RX; //these pins have to be assigned dynamically because of hw version v3.1
 
 extern esp_adc_cal_characteristics_t * adc_chars_CP;
@@ -1505,9 +1516,26 @@ void read_settings() {
 
         CapacityLimit = preferences.getUShort("CapacityLim", 0);
         // Restore monthly peak from NVS
-        OcppMeterManual = preferences.getUChar("OcppMtrManual", 0);
         preferences.getString("OcppMtrType", OcppMeterType, sizeof(OcppMeterType));
         preferences.getString("OcppMtrSerial", OcppMeterSerial, sizeof(OcppMeterSerial));
+        OcppBootOverride = preferences.getUChar("OcppBootOvr", 0);
+        // One-time migration from the old meter-identity "Manual" switch: keep
+        // sending exactly what the old firmware sent, then drop the key.
+        if (preferences.isKey("OcppMtrManual")) {
+            OcppBootOverride |= ocpp_migrate_meter_manual(preferences.getUChar("OcppMtrManual", 0),
+                                                          OcppMeterType, OcppMeterSerial);
+            if (!(OcppBootOverride & (1u << OCPP_BOOT_METER_TYPE)))   OcppMeterType[0] = '\0';
+            if (!(OcppBootOverride & (1u << OCPP_BOOT_METER_SERIAL))) OcppMeterSerial[0] = '\0';
+            preferences.putUChar("OcppBootOvr", OcppBootOverride);
+            preferences.putString("OcppMtrType", OcppMeterType);
+            preferences.putString("OcppMtrSerial", OcppMeterSerial);
+            preferences.remove("OcppMtrManual");
+            _LOG_A("OCPP meter identity migrated from Manual switch (overrides 0x%02x)\n", OcppBootOverride);
+        }
+        preferences.getString("OcppCpVendor", OcppCpVendor, sizeof(OcppCpVendor));
+        preferences.getString("OcppCpModel", OcppCpModel, sizeof(OcppCpModel));
+        preferences.getString("OcppCpSerial", OcppCpSerial, sizeof(OcppCpSerial));
+        preferences.getString("OcppFwVer", OcppFwVersion, sizeof(OcppFwVersion));
 
         CapacityState.monthly.monthly_peak_w = preferences.getInt("CapPeak", 0);
         CapacityState.monthly.peak_month = preferences.getUChar("CapMonth", 0);
@@ -1593,11 +1621,15 @@ void write_settings(void) {
     PREFS_PUT_UCHAR_IF_CHANGED("LedMode", LedMode);
     PREFS_PUT_UCHAR_IF_CHANGED("AuthMode", AuthMode);
 
-    PREFS_PUT_UCHAR_IF_CHANGED("OcppMtrManual", OcppMeterManual);
     // Strings compare against NVS like every other key since the settingsCache
     // mirror was removed; these two change once during onboarding anyway.
     PREFS_PUT_STR_IF_CHANGED("OcppMtrType", OcppMeterType);
     PREFS_PUT_STR_IF_CHANGED("OcppMtrSerial", OcppMeterSerial);
+    PREFS_PUT_UCHAR_IF_CHANGED("OcppBootOvr", OcppBootOverride);
+    PREFS_PUT_STR_IF_CHANGED("OcppCpVendor", OcppCpVendor);
+    PREFS_PUT_STR_IF_CHANGED("OcppCpModel", OcppCpModel);
+    PREFS_PUT_STR_IF_CHANGED("OcppCpSerial", OcppCpSerial);
+    PREFS_PUT_STR_IF_CHANGED("OcppFwVer", OcppFwVersion);
 
     PREFS_PUT_USHORT_IF_CHANGED("CapacityLim", CapacityLimit);
     // Persist monthly peak across reboots. Routed through the change check like
@@ -1711,22 +1743,64 @@ bool ocppLockingTxDefined() {
     return OcppLockingTx != nullptr;
 }
 
-/* BootNotification meter identity, positions 5 and 6 of ChargerCredentials.
- * The fallback and override rules live in pure C ocpp_resolve_meter_identity()
- * so they are unit-tested; these wrappers only supply the current settings and
- * the built-in meter name. A NULL serial makes the library omit the field. */
-static const char *ocppMeterTypeToReport(void) {
-    const char *type = NULL;
-    ocpp_resolve_meter_identity(OcppMeterManual, OcppMeterType, OcppMeterSerial,
-                                (const char *) EMConfig[EVMeter.Type].Desc, &type, NULL);
-    return type;
+/* BootNotification charge point identity. Storage and defaults live here; the
+ * override / omit / required-fallback rules are pure C in ocpp_logic.c. */
+static char *ocppBootBuffer(ocpp_boot_field_t field, size_t *size) {
+    switch (field) {
+        case OCPP_BOOT_CP_VENDOR:  *size = sizeof(OcppCpVendor);  return OcppCpVendor;
+        case OCPP_BOOT_CP_MODEL:   *size = sizeof(OcppCpModel);   return OcppCpModel;
+        case OCPP_BOOT_CP_SERIAL:  *size = sizeof(OcppCpSerial);  return OcppCpSerial;
+        case OCPP_BOOT_FW_VERSION: *size = sizeof(OcppFwVersion); return OcppFwVersion;
+        case OCPP_BOOT_METER_TYPE:   *size = sizeof(OcppMeterType);   return OcppMeterType;
+        case OCPP_BOOT_METER_SERIAL: *size = sizeof(OcppMeterSerial); return OcppMeterSerial;
+        default:                   *size = 0;                     return nullptr;
+    }
 }
 
-static const char *ocppMeterSerialToReport(void) {
-    const char *serial = NULL;
-    ocpp_resolve_meter_identity(OcppMeterManual, OcppMeterType, OcppMeterSerial,
-                                (const char *) EMConfig[EVMeter.Type].Desc, NULL, &serial);
-    return serial;
+const char *ocppBootDefault(ocpp_boot_field_t field) {
+    static char serialStr[12];
+    switch (field) {
+        case OCPP_BOOT_CP_VENDOR:  return "Stegen Electronics";
+        case OCPP_BOOT_CP_MODEL:   return "SmartEVSE";
+        case OCPP_BOOT_CP_SERIAL:
+            snprintf(serialStr, sizeof(serialStr), "%u", (unsigned) serialnr);
+            return serialStr;
+        case OCPP_BOOT_FW_VERSION: return VERSION;
+        case OCPP_BOOT_METER_TYPE:   return (const char *) EMConfig[EVMeter.Type].Desc;
+        case OCPP_BOOT_METER_SERIAL: return "";   // not readable over Modbus
+        default:                   return "";
+    }
+}
+
+bool ocppBootIsOverridden(ocpp_boot_field_t field) {
+    return field < OCPP_BOOT_FIELD_COUNT && (OcppBootOverride & (1u << field));
+}
+
+const char *ocppBootDisplay(ocpp_boot_field_t field) {
+    size_t size;
+    const char *buf = ocppBootBuffer(field, &size);
+    if (!buf) return "";
+    return ocppBootIsOverridden(field) ? buf : ocppBootDefault(field);
+}
+
+const char *ocppBootReport(ocpp_boot_field_t field) {
+    size_t size;
+    const char *buf = ocppBootBuffer(field, &size);
+    return ocpp_resolve_boot_field(field, ocppBootIsOverridden(field), buf, ocppBootDefault(field));
+}
+
+void ocppBootStore(ocpp_boot_field_t field, const char *value) {
+    size_t size;
+    char *buf = ocppBootBuffer(field, &size);
+    if (!buf) return;
+    if (ocpp_boot_field_is_override(value, ocppBootDefault(field))) {
+        snprintf(buf, size, "%s", value ? value : "");
+        OcppBootOverride |= (1u << field);
+    } else {
+        // Submitted the default unchanged: follow the default again.
+        buf[0] = '\0';
+        OcppBootOverride &= ~(1u << field);
+    }
 }
 
 #ifdef MO_CUSTOM_CONSOLE
@@ -1845,8 +1919,9 @@ void ocppInit() {
 
     mocpp_initialize(
             *OcppWsClient, //WebSocket adapter for MicroOcpp
-            ChargerCredentials("SmartEVSE", "Stegen Electronics", VERSION, String(serialnr).c_str(),
-                               ocppMeterSerialToReport(), ocppMeterTypeToReport()),
+            ChargerCredentials(ocppBootReport(OCPP_BOOT_CP_MODEL), ocppBootReport(OCPP_BOOT_CP_VENDOR),
+                               ocppBootReport(OCPP_BOOT_FW_VERSION), ocppBootReport(OCPP_BOOT_CP_SERIAL),
+                               ocppBootReport(OCPP_BOOT_METER_SERIAL), ocppBootReport(OCPP_BOOT_METER_TYPE)),
             filesystem);
 
     // Replaces MicroOcpp's own handler, registered by mocpp_initialize()

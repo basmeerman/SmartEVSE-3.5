@@ -516,6 +516,37 @@ You will need a Backend Provider (BP) that supports the **OCPP 1.6j** protocol. 
 2. Configure an [EV METER](#ev-meter) to measure the energy supplied to the car.
 3. To use the **RFID reader** with OCPP, set the [RFID](#rfid) mode to **Rmt/OCPP**. Note that other RFID modes override OCPP access control.
 
+## OCPP charge point identity
+
+The BootNotification also tells the backend who made the charger and which
+firmware it runs. CSMSes often key allow-lists and firmware-matching rules off
+these values, so the OCPP section of the web UI lets the owner change them —
+useful to test how a backend reacts to a different vendor, model or version.
+
+| Web UI field | OCPP field | Default | Limit | Required |
+|---|---|---|---|---|
+| Vendor | `chargePointVendor` | `Stegen Electronics` | 20 | yes |
+| Model | `chargePointModel` | `SmartEVSE` | 20 | yes |
+| Serial number | `chargePointSerialNumber` | controller serial number | 25 | no |
+| Firmware version | `firmwareVersion` | running firmware version | 50 | no |
+| Meter type | `meterType` | EV meter name, e.g. `Eastron3P` | 25 | no |
+| Meter serial | `meterSerialNumber` | none (not sent) | 25 | no |
+
+- The fields show the value currently reported. Saving a field unchanged keeps
+  it **following its default** — the firmware version then keeps tracking
+  upgrades. Saving a different value stores an override.
+- **Vendor** and **Model** cannot be empty. Clearing any other field omits it
+  from the BootNotification.
+- **Restore defaults** refills all six fields with the built-in values; press
+  **Save OCPP** to apply.
+- Printable ASCII only. The same settings are readable and writable over the
+  REST API (`ocpp_cp_vendor`, `ocpp_cp_model`, `ocpp_cp_serial`,
+  `ocpp_fw_version`, `ocpp_meter_type`, `ocpp_meter_serial`; `GET /settings`
+  returns `ocpp.cp_vendor` … plus `ocpp.*_default`).
+
+Like the meter identity below, the BootNotification is sent once per OCPP
+session: reconnect OCPP or reboot for the backend to see a change.
+
 ## OCPP meter identity
 
 At startup SmartEVSE sends a BootNotification describing itself to the backend.
@@ -533,19 +564,24 @@ declaration or type certificate. `Eastron3P` is a 10-character display label,
 not the type-approved model designation on the certificate, so it cannot be
 matched — and the serial number is not readable over Modbus at all.
 
-Tick **Manual** under *Meter info* in the OCPP section of the web UI to enter
-both yourself:
+Enter both yourself in the OCPP section of the web UI:
 
 - **Meter type** — the model designation exactly as printed on the meter's type
   plate, matching its MID declaration, e.g. `Eastron SDM72D-M-MID`.
 - **Meter serial** — the serial number from the same type plate.
 
-Both are limited to 25 characters, the OCPP 1.6 field limit. Leave *Meter type*
-empty to fall back to the built-in name; leave *Meter serial* empty and the
-field is omitted entirely rather than sent blank. Clearing the **Manual** tick
-restores the default behaviour without erasing what you typed.
+They follow the same rules as the charge point identity above: left unchanged,
+*Meter type* follows the configured EV meter; a cleared field is omitted rather
+than sent blank; **Restore defaults** goes back to the built-in meter name and
+no serial.
 
-These three settings are available in the **web UI only** — they are free text
+Earlier firmware had a **Manual** tick box for these two fields. Settings saved
+with it are converted once on the first boot of this firmware, so the
+BootNotification does not change. The REST parameter `ocpp_meter_manual=0` is
+still accepted and resets both fields to their defaults; `ocpp.meter_manual` in
+`GET /settings` is read-only and is 1 when either field is overridden.
+
+These settings are available in the **web UI only** — they are free text
 that no LCD button sequence can enter sensibly, and they are set once at
 onboarding. They are also readable and writable over the REST API.
 
